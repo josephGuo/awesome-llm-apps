@@ -1,5 +1,6 @@
 from code_blocks import match_code_blocks
 import os
+import hashlib
 import tempfile
 import csv
 import streamlit as st
@@ -17,6 +18,8 @@ def preprocess_and_save(file):
             df = pd.read_csv(file, encoding='utf-8', na_values=['NA', 'N/A', 'missing'])
         elif file.name.endswith('.xlsx'):
             df = pd.read_excel(file, na_values=['NA', 'N/A', 'missing'])
+            # Excel can store year headers as numbers. Streamlit charts need column names as text.
+            df.columns = df.columns.map(str)
         else:
             st.error("Unsupported file format. Please upload a CSV or Excel file.")
             return None, None, None
@@ -59,9 +62,28 @@ with st.sidebar:
 # File upload widget
 uploaded_file = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx"])
 
+if uploaded_file is None:
+    previous = st.session_state.pop("prepared_upload", None)
+    if previous and os.path.isfile(previous[1][0]):
+        os.unlink(previous[1][0])
+
 if uploaded_file is not None and "openai_key" in st.session_state:
     # Preprocess and save the uploaded file
-    temp_path, columns, df = preprocess_and_save(uploaded_file)
+    digest = (os.path.splitext(uploaded_file.name)[1].lower(), hashlib.sha256(uploaded_file.getvalue()).digest())
+    previous = st.session_state.get("prepared_upload")
+    if previous and previous[0] == digest and os.path.isfile(previous[1][0]):
+        temp_path, columns, df = previous[1]
+        # Reset the working copy before loading a new in-memory database.
+        df.to_csv(temp_path, index=False, quoting=csv.QUOTE_ALL)
+    else:
+        if previous:
+            st.session_state.pop("prepared_upload")
+            if os.path.isfile(previous[1][0]):
+                os.unlink(previous[1][0])
+        uploaded_file.seek(0)
+        temp_path, columns, df = preprocess_and_save(uploaded_file)
+        if temp_path:
+            st.session_state["prepared_upload"] = (digest, (temp_path, columns, df))
     
     if temp_path and columns and df is not None:
         # Display the uploaded data as a table
@@ -86,11 +108,8 @@ if uploaded_file is not None and "openai_key" in st.session_state:
         # Initialize DuckDbTools
         duckdb_tools = DuckDbTools()
         
-        # Load the CSV file into DuckDB as a table
-        duckdb_tools.load_local_csv_to_table(
-            path=temp_path,
-            table="uploaded_data",
-        )
+        # The exported CSV always has a header, even when its labels look like data.
+        duckdb_tools.connection.read_csv(temp_path, header=True).create("uploaded_data")
         
         # Initialize the Agent with DuckDB and Pandas tools
         openai_model = (os.getenv("OPENAI_MODEL") or "").strip() or "gpt-6-luna"
